@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -eu
 unset RC_LAUNCH_TIMEOUT_SECS RC_LAUNCH_TMUX_SOCKET
-unset STUB_CLAUDE_MODE STUB_CLAUDE_DELAY_SECS STUB_CLAUDE_URL STUB_CLAUDE_URL2 STUB_CLAUDE_RECORD_DIR
+unset STUB_CLAUDE_MODE STUB_CLAUDE_DELAY_SECS STUB_CLAUDE_URL STUB_CLAUDE_URL2 STUB_CLAUDE_RECORD_DIR STUB_CLAUDE_RACE_FILE
 
 root=$(cd -P -- "$(dirname "$0")/.." && pwd -P)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/rc-launch-smoke.XXXXXX")
@@ -27,7 +27,7 @@ begin_case() {
 no_sessions() { ! "$tmux_bin" -S "$socket" list-sessions -F '#S' 2>/dev/null | grep -q '^rc-'; }
 assert_server() { [ -n "${server_pid:-}" ] && kill -0 "$server_pid" 2>/dev/null && [ "$("$tmux_bin" -S "$socket" display-message -p -t sentinel '#{pid}' 2>/dev/null)" = "$server_pid" ] || fail "tmux server did not persist for $case_dir"; }
 stop_server() { [ -n "${socket:-}" ] || return 0; "$tmux_bin" -S "$socket" kill-server 2>/dev/null || :; "$tmux_bin" -S "$socket" list-sessions >/dev/null 2>&1 && fail "tmux server survived cleanup for $case_dir" || :; }
-end_case() { no_sessions || fail "leftover rc session in $case_dir"; stop_server; cd "$root"; rm -rf "$case_dir"; socket=; server_pid=; unset STUB_CLAUDE_MODE STUB_CLAUDE_DELAY_SECS STUB_CLAUDE_URL STUB_CLAUDE_URL2; }
+end_case() { no_sessions || fail "leftover rc session in $case_dir"; stop_server; cd "$root"; rm -rf "$case_dir"; socket=; server_pid=; unset STUB_CLAUDE_MODE STUB_CLAUDE_DELAY_SECS STUB_CLAUDE_URL STUB_CLAUDE_URL2 STUB_CLAUDE_RACE_FILE; }
 cleanup() { if [ -n "${launcher_pid:-}" ]; then kill "$launcher_pid" 2>/dev/null || :; wait "$launcher_pid" 2>/dev/null || :; fi; stop_server || :; cd "$root" 2>/dev/null || :; rm -rf "$tmp"; }
 trap cleanup EXIT
 set_tmux_environment() { if [ -n "$2" ]; then "$tmux_bin" -S "$socket" set-environment -g "$1" "$2"; else "$tmux_bin" -S "$socket" set-environment -gu "$1"; fi; }
@@ -37,6 +37,7 @@ set_stub_environment() {
   set_tmux_environment STUB_CLAUDE_DELAY_SECS "${STUB_CLAUDE_DELAY_SECS:-}"
   set_tmux_environment STUB_CLAUDE_URL "${STUB_CLAUDE_URL:-}"
   set_tmux_environment STUB_CLAUDE_URL2 "${STUB_CLAUDE_URL2:-}"
+  set_tmux_environment STUB_CLAUDE_RACE_FILE "${STUB_CLAUDE_RACE_FILE:-}"
 }
 run() {
   record=$case_dir/record-$1; shift; mkdir -p "$record"
@@ -87,6 +88,47 @@ begin_case never
 STUB_CLAUDE_MODE=never RC_LAUNCH_TIMEOUT_SECS=1 run never "$target" never; eq "$status" 3; [ ! -s "$record/out" ] || fail stdout
 grep -q 'session rc-never' "$record/err"; grep -q 'tmux attach -t rc-never' "$record/err"; grep -q 'tmux kill-session -t rc-never' "$record/err"
 eq "$("$tmux_bin" -S "$socket" show-options -w -t rc-never remain-on-exit)" 'remain-on-exit off'; kill_s rc-never; end_case
+
+begin_case trust
+STUB_CLAUDE_MODE=trust RC_LAUNCH_TIMEOUT_SECS=3 run trust "$target" trust; eq "$status" 5; [ ! -s "$record/out" ] || fail trust-stdout
+grep -q 'session rc-trust is blocked on Claude Code' "$record/err" || fail trust-message
+grep -q 'tmux attach -t =rc-trust' "$record/err" || fail trust-attach
+grep -q 'tmux kill-session -t =rc-trust' "$record/err" || fail trust-kill
+"$tmux_bin" -S "$socket" has-session -t '=rc-trust' || fail trust-session
+eq "$("$tmux_bin" -S "$socket" show-options -w -t rc-trust remain-on-exit)" 'remain-on-exit on'; kill_s rc-trust; end_case
+
+begin_case trust-continue
+"$tmux_bin" -S "$socket" set-option -g default-size 80x80
+STUB_CLAUDE_MODE=trust-continue RC_LAUNCH_TIMEOUT_SECS=2 run trust-continue "$target" trust-continue; eq "$status" 3; [ ! -s "$record/out" ] || fail trust-continue-stdout
+! grep -q 'blocked on Claude Code' "$record/err" || fail trust-continue-stale-prompt; kill_s rc-trust-continue; end_case
+
+begin_case trust-permissions
+STUB_CLAUDE_MODE=trust-permissions RC_LAUNCH_TIMEOUT_SECS=3 run trust-permissions "$target" trust-permissions; eq "$status" 5; [ ! -s "$record/out" ] || fail trust-permissions-stdout
+grep -q 'session rc-trust-permissions is blocked on Claude Code' "$record/err" || fail trust-permissions-message
+"$tmux_bin" -S "$socket" has-session -t '=rc-trust-permissions' || fail trust-permissions-session
+eq "$("$tmux_bin" -S "$socket" show-options -w -t rc-trust-permissions remain-on-exit)" 'remain-on-exit on'; kill_s rc-trust-permissions; end_case
+
+begin_case trust-permissions-continue
+"$tmux_bin" -S "$socket" set-option -g default-size 80x80
+STUB_CLAUDE_MODE=trust-permissions-continue RC_LAUNCH_TIMEOUT_SECS=2 run trust-permissions-continue "$target" trust-permissions-continue; eq "$status" 3; [ ! -s "$record/out" ] || fail trust-permissions-continue-stdout
+! grep -q 'blocked on Claude Code' "$record/err" || fail trust-permissions-continue-stale-prompt; kill_s rc-trust-permissions-continue; end_case
+
+begin_case trust-race
+mkdir "$case_dir/bin"; race_release=$case_dir/release
+printf '%s\n' '#!/usr/bin/env bash' \
+  'scrollback=0; previous=; command_name=' \
+  'for arg in "$@"; do [ "$previous" = -S ] && [ "$arg" = - ] && scrollback=1; [ "$arg" = capture-pane ] && command_name=capture-pane; previous=$arg; done' \
+  'if [ "$command_name" = capture-pane ] && [ "$scrollback" -eq 0 ]; then touch "$STUB_CLAUDE_RACE_FILE"; sleep 1; fi' \
+  'exec "$TMUX_REAL" "$@"' >"$case_dir/bin/tmux"
+chmod 755 "$case_dir/bin/tmux"
+STUB_CLAUDE_MODE=trust-race STUB_CLAUDE_RACE_FILE=$race_release; set_stub_environment
+set +e
+PATH="$case_dir/bin:$tmp/bin:$base_path" TMUX_REAL="$tmux_bin" STUB_CLAUDE_RECORD_DIR="$record" STUB_CLAUDE_MODE=trust-race STUB_CLAUDE_RACE_FILE="$race_release" RC_LAUNCH_TIMEOUT_SECS=3 "$root/scripts/rc-launch.sh" "$target" trust-race >"$case_dir/out" 2>"$case_dir/err"
+status=$?
+set -e
+eq "$status" 4; [ ! -s "$case_dir/out" ] || fail trust-race-stdout
+"$tmux_bin" -S "$socket" has-session -t '=rc-trust-race' || fail trust-race-session
+eq "$("$tmux_bin" -S "$socket" show-options -w -t rc-trust-race remain-on-exit)" 'remain-on-exit on'; kill_s rc-trust-race; end_case
 
 begin_case exiting
 STUB_CLAUDE_MODE=exit run exiting "$target" exiting; eq "$status" 4; [ ! -s "$record/out" ] || fail stdout

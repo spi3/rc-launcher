@@ -48,6 +48,34 @@ EOF
 }
 kill_created_session() { if ! run_tmux kill-session -t "$session_id"; then warn "could not kill session $session"; fi; }
 reset_remain_on_exit() { if ! run_tmux set-option -w -t "$window_id" remain-on-exit off; then warn "could not disable remain-on-exit for session $session"; fi; }
+# Trusting a directory is a user security decision.  Keep the session available
+# for an interactive confirmation instead of sending an answer to Claude.
+trust_prompt() {
+  # A prompt in scrollback, or even elsewhere on a tall visible pane, is not
+  # actionable.  The real Claude Code interstitial's ordered choice/footer
+  # suffix must still occupy the terminal tail.
+  printf '%s\n' "$1" | awk '
+    {
+      line = $0
+      sub(/^[[:space:]]+/, "", line)
+      sub(/[[:space:]]+$/, "", line)
+      if (line != "") {
+        before_previous = previous
+        previous = last
+        last = tolower(line)
+      }
+    }
+    END {
+      exit !(before_previous ~ /1[.] yes,? i trust this folder/ && previous ~ /2[.] no,? (exit|continue without these permissions)$/ && last ~ /^enter to confirm .* esc to cancel$/)
+    }
+  '
+}
+trust_blocked() {
+  # An attachable-session exit must fail closed: retain the pane until the
+  # user confirms trust or explicitly kills the session.
+  printf "session %s is blocked on Claude Code's trust prompt; attach once to confirm trust with tmux attach -t %s, or pre-trust the directory; to stop it use tmux kill-session -t %s\n" "$session" "$session_target" "$session_target" >&2
+  exit 5
+}
 launch_failed() {
   report_failure_evidence
   kill_created_session
@@ -119,7 +147,7 @@ fi
 # An interrupted launcher deliberately leaves its detached session alone.
 trap 'exit 130' INT
 trap 'exit 143' TERM
-last_capture=; deadline_url=; deadline=$timeout; next_tick=0; setup_failed=0
+last_capture=; deadline_url=; deadline=$timeout; next_tick=0; setup_failed=0; trust_observed=0
 # A slow creation RPC still owns the launch budget: no further setup RPC is
 # allowed before the one final capture below.
 if [ "$SECONDS" -lt "$deadline" ]; then
@@ -140,11 +168,16 @@ while :; do
   [ "$now" -ge "$deadline" ] && break
   if [ "$now" -lt "$next_tick" ]; then sleep $((next_tick - now)); continue; fi
   next_tick=$((now + 1))
+  trust_pending=0
   if capture=$(run_tmux capture-pane -p -S - -J -t "$pane_id" 2>/dev/null); then
     last_capture=$capture; url=$(extract_url "$capture")
     if [ -n "$url" ]; then
       if [ $((SECONDS - launch_seconds)) -lt "$deadline" ]; then printf '%s\n' "$url"; reset_remain_on_exit; exit 0; fi
       deadline_url=$url
+    fi
+    if [ -z "$url" ] && trust_prompt "$capture"; then
+      trust_pending=1
+      trust_observed=1
     fi
   fi
   [ "$SECONDS" -ge "$deadline" ] && break
@@ -152,7 +185,32 @@ while :; do
   [ "$SECONDS" -ge "$deadline" ] && break
   pane_dead; pane_state=$?
   [ "$SECONDS" -ge "$deadline" ] && break
-  if [ "$state" -eq 1 ] || [ "$pane_state" -eq 0 ]; then launch_failed; fi
+  if [ "$trust_pending" -eq 1 ]; then
+    # Scrollback can retain the prompt after Claude exits or the user answers
+    # it.  Exit 5 needs a live pane and a fresh visible-screen prompt.
+    if [ "$state" -ne 0 ] || [ "$pane_state" -ne 1 ]; then
+      report_failure_evidence
+      exit 4
+    fi
+    current_capture=$(run_tmux capture-pane -p -J -t "$pane_id" 2>/dev/null) || {
+      report_failure_evidence
+      exit 4
+    }
+    if trust_prompt "$current_capture"; then
+      # Recheck after the fresh capture: Claude may exit while it is read.
+      session_state; state=$?
+      pane_dead; pane_state=$?
+      if [ "$state" -eq 0 ] && [ "$pane_state" -eq 1 ]; then trust_blocked; fi
+      report_failure_evidence
+      exit 4
+    fi
+  fi
+  if [ "$state" -eq 1 ] || [ "$pane_state" -eq 0 ]; then
+    # A prompt was actionable earlier in this launch, but its pane is no
+    # longer live.  Keep its retained evidence instead of cleaning it up.
+    if [ "$trust_observed" -eq 1 ]; then report_failure_evidence; exit 4; fi
+    launch_failed
+  fi
 done
 # Final capture: the only post-deadline attempt eligible to return a URL.
 final_url=
@@ -165,7 +223,7 @@ if [ "$setup_failed" -eq 1 ]; then
   kill_created_session
   exit 4
 fi
-session_state || :
+session_state; state=$?
 pane_dead final; pane_state=$?
 # Only a current live-pane result authorizes remain-on-exit reset.  A URL
 # still wins, but unknown/dead paths intentionally leave retained evidence.
@@ -173,6 +231,29 @@ if [ -n "$final_url" ] || [ -n "$deadline_url" ]; then
   if [ -n "$final_url" ]; then printf '%s\n' "$final_url"; else printf '%s\n' "$deadline_url"; fi
   [ "$pane_state" -eq 1 ] && reset_remain_on_exit
   exit 0
+fi
+if trust_prompt "$last_capture"; then
+  trust_observed=1
+  # Do not mistake retained scrollback for a currently actionable prompt.
+  if [ "$state" -ne 0 ] || [ "$pane_state" -ne 1 ]; then
+    report_failure_evidence
+    exit 4
+  fi
+  current_capture=$(run_tmux capture-pane -p -J -t "$pane_id" 2>/dev/null) || {
+    report_failure_evidence
+    exit 4
+  }
+  if trust_prompt "$current_capture"; then
+    session_state; state=$?
+    pane_dead final; pane_state=$?
+    if [ "$state" -eq 0 ] && [ "$pane_state" -eq 1 ]; then trust_blocked; fi
+    report_failure_evidence
+    exit 4
+  fi
+fi
+if [ "$trust_observed" -eq 1 ] && { [ "$state" -ne 0 ] || [ "$pane_state" -ne 1 ]; }; then
+  report_failure_evidence
+  exit 4
 fi
 if [ "$pane_state" -eq 1 ]; then
   reset_remain_on_exit

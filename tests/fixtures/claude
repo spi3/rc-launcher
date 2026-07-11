@@ -4,9 +4,39 @@ mkdir -p "$record_dir"
 printf '%s\n' "$@" > "$record_dir/argv"
 pwd -P > "$record_dir/cwd"
 env > "$record_dir/env"
+trust_interstitial() {
+  # Captured verbatim from Claude Code 2.1.207 in a fresh tmux workspace.
+  printf '%s\n' \
+    '' \
+    '────────────────────────────────────────────────────────────────────────────────' \
+    ' Accessing workspace:' \
+    '' \
+    ' /tmp/rc-launcher-live-trust.BSZ9zz' \
+    '' \
+    ' Quick safety check: Is this a project you created or one you trust? (Like your' \
+    ' own code, a well-known open source project, or work from your team). If not,' \
+    " take a moment to review what's in this folder first." \
+    '' \
+    " Claude Code'll be able to read, edit, and execute files here." \
+    '' \
+    ' Security guide' \
+    '' \
+    ' ❯ 1. Yes, I trust this folder' \
+    '   2. No, exit' \
+    '' \
+    ' Enter to confirm · Esc to cancel'
+}
+trust_interstitial_without_permissions() {
+  trust_interstitial | sed 's/2\. No, exit/2. No, continue without these permissions/'
+}
 case "${STUB_CLAUDE_MODE:-url}" in
   url) printf '%s\n' 'RC stub starting'; sleep "${STUB_CLAUDE_DELAY_SECS:-1}"; printf '%s\n' "${STUB_CLAUDE_URL:-https://claude.ai/remote/stub0123456789abcdef}"; [ -z "${STUB_CLAUDE_URL2:-}" ] || printf '%s\n' "$STUB_CLAUDE_URL2"; while :; do sleep 60; done ;;
   never) printf '%s\n' 'RC stub starting'; while :; do sleep 60; done ;;
+  trust) trust_interstitial; while :; do sleep 60; done ;;
+  trust-continue) trust_interstitial; i=1; while [ "$i" -le 30 ]; do printf 'Claude continues after trust: %s\n' "$i"; i=$((i + 1)); done; while :; do sleep 60; done ;;
+  trust-permissions) trust_interstitial_without_permissions; while :; do sleep 60; done ;;
+  trust-permissions-continue) trust_interstitial_without_permissions; i=1; while [ "$i" -le 30 ]; do printf 'Claude continues after trust: %s\n' "$i"; i=$((i + 1)); done; while :; do sleep 60; done ;;
+  trust-race) trust_interstitial; while [ ! -e "${STUB_CLAUDE_RACE_FILE:?STUB_CLAUDE_RACE_FILE is required}" ]; do sleep 0.05; done; exit 1 ;;
   exit) printf '%s\n' 'RC_STUB_FATAL: simulated startup failure'; exit 1 ;;
   *) exit 64 ;;
 esac
