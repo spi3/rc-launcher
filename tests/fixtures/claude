@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+record_dir=${STUB_CLAUDE_RECORD_DIR:?STUB_CLAUDE_RECORD_DIR is required}
+mkdir -p "$record_dir"
+printf '%s\n' "$@" > "$record_dir/argv"
+pwd -P > "$record_dir/cwd"
+env > "$record_dir/env"
+case "${STUB_CLAUDE_MODE:-url}" in
+  url) printf '%s\n' 'RC stub starting'; sleep "${STUB_CLAUDE_DELAY_SECS:-1}"; printf '%s\n' "${STUB_CLAUDE_URL:-https://claude.ai/remote/stub0123456789abcdef}"; [ -z "${STUB_CLAUDE_URL2:-}" ] || printf '%s\n' "$STUB_CLAUDE_URL2"; while :; do sleep 60; done ;;
+  never) printf '%s\n' 'RC stub starting'; while :; do sleep 60; done ;;
+  exit) printf '%s\n' 'RC_STUB_FATAL: simulated startup failure'; exit 1 ;;
+  *) exit 64 ;;
+esac
