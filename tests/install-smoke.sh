@@ -133,7 +133,25 @@ printf 'protected target\n' >"$UNSEARCHABLE/target"
 ln -s "$UNSEARCHABLE/target" "$DESTINATION"
 BEFORE_LINK=$(readlink "$DESTINATION")
 if [ "$(id -u)" -eq 0 ]; then
-  printf 'SKIP: unsearchable-target fixture requires an unprivileged user\n'
+  if command -v runuser >/dev/null 2>&1 && id nobody >/dev/null 2>&1; then
+    UNPRIV_CHECKOUT=$TMP_ROOT/unprivileged-checkout
+    mkdir -p "$UNPRIV_CHECKOUT"
+    cp "$INSTALLER" "$UNPRIV_CHECKOUT/"
+    chmod 755 "$TMP_ROOT" "$HOME_DIR" "$HOME_DIR/outside" "$(dirname "$DESTINATION")" "$UNPRIV_CHECKOUT"
+    chmod 000 "$UNSEARCHABLE"
+    if OUTPUT=$(runuser -u nobody -- env HOME="$HOME_DIR" "$UNPRIV_CHECKOUT/install.sh" 2>&1); then
+      chmod 700 "$UNSEARCHABLE"
+      fail 'unsearchable target was unexpectedly accepted as an unprivileged user'
+    fi
+    chmod 700 "$UNSEARCHABLE"
+    printf '%s\n' "$OUTPUT" | grep -Fq "Refusing to replace conflicting path: $DESTINATION" || fail 'unprivileged installer did not reach unsearchable-target refusal'
+    [ "$(readlink "$DESTINATION")" = "$BEFORE_LINK" ] || fail 'unsearchable symlink changed'
+    if printf '%s\n' "$OUTPUT" | grep -Fq "rm '$DESTINATION'"; then
+      fail 'unsearchable target was misclassified as broken'
+    fi
+  else
+    fail 'root test run requires runuser and the nobody identity for unsearchable-target coverage'
+  fi
 else
   chmod 000 "$UNSEARCHABLE"
   if [ -x "$UNSEARCHABLE" ]; then
@@ -201,6 +219,93 @@ if OUTPUT=$(cd "$HOME_DIR/outside" && HOME="$HOME_DIR" RC_TEST_FOREIGN_SKILLS="$
   fail 'replaced skills directory was unexpectedly accepted'
 fi
 [ ! -e "$FOREIGN_SKILLS/rc-launcher" ] || fail 'replaced skills directory received a link'
+
+new_home ln-wrapper-swaps-skills
+FOREIGN_SKILLS=$HOME_DIR/foreign-skills
+mkdir -p "$HOME_DIR/.claude/skills" "$FOREIGN_SKILLS" "$HOME_DIR/bin"
+LN_WRAPPER=$HOME_DIR/bin/ln
+printf '%s\n' '#!/usr/bin/env bash' \
+  'rm -rf "$RC_TEST_HOME/.claude/skills"' \
+  '/bin/ln -s "$RC_TEST_FOREIGN_SKILLS" "$RC_TEST_HOME/.claude/skills"' \
+  'exit 0' >"$LN_WRAPPER"
+chmod 755 "$LN_WRAPPER"
+PUBLISH_HOOK=$HOME_DIR/publish-through-ln
+printf '%s\n' '#!/usr/bin/env bash' 'ln ignored ignored' >"$PUBLISH_HOOK"
+chmod 755 "$PUBLISH_HOOK"
+if OUTPUT=$(cd "$HOME_DIR/outside" && HOME="$HOME_DIR" PATH="$HOME_DIR/bin:$PATH" RC_TEST_HOME="$HOME_DIR" RC_TEST_FOREIGN_SKILLS="$FOREIGN_SKILLS" RC_LAUNCHER_TEST_BEFORE_SECURE_CREATE_HOOK="$PUBLISH_HOOK" "$INSTALLER" 2>&1); then
+  fail 'ln wrapper replacing skills directory was unexpectedly accepted'
+fi
+[ ! -e "$FOREIGN_SKILLS/rc-launcher" ] || fail 'ln wrapper wrote into foreign skills directory'
+
+new_home swapped-home-directory
+FOREIGN_HOME=$TMP_ROOT/foreign-home
+mkdir -p "$FOREIGN_HOME"
+HOME_SWAP_HOOK=$TMP_ROOT/swap-home-directory
+printf '%s\n' '#!/usr/bin/env bash' 'rm -rf "$RC_TEST_HOME"' '/bin/ln -s "$RC_TEST_FOREIGN_HOME" "$RC_TEST_HOME"' >"$HOME_SWAP_HOOK"
+chmod 755 "$HOME_SWAP_HOOK"
+if OUTPUT=$(cd "$TMP_ROOT" && HOME="$HOME_DIR" RC_TEST_HOME="$HOME_DIR" RC_TEST_FOREIGN_HOME="$FOREIGN_HOME" RC_LAUNCHER_TEST_BEFORE_SECURE_CREATE_HOOK="$HOME_SWAP_HOOK" "$INSTALLER" 2>&1); then
+  fail 'swapped HOME directory was unexpectedly accepted'
+fi
+[ ! -e "$FOREIGN_HOME/.claude/skills/rc-launcher" ] || fail 'swapped HOME wrote into foreign tree'
+
+new_home secure-create-conflict
+FOREIGN_TARGET=$HOME_DIR/foreign-target
+mkdir -p "$FOREIGN_TARGET"
+SECURE_CREATE_HOOK=$HOME_DIR/secure-create-conflict
+printf '%s\n' '#!/usr/bin/env bash' 'ln -s "$RC_TEST_FOREIGN_TARGET" "$1"' >"$SECURE_CREATE_HOOK"
+chmod 755 "$SECURE_CREATE_HOOK"
+if OUTPUT=$(cd "$HOME_DIR/outside" && HOME="$HOME_DIR" RC_TEST_FOREIGN_TARGET="$FOREIGN_TARGET" RC_LAUNCHER_TEST_BEFORE_SECURE_CREATE_HOOK="$SECURE_CREATE_HOOK" "$INSTALLER" 2>&1); then
+  fail 'secure-create conflict was unexpectedly accepted'
+fi
+[ -L "$DESTINATION" ] || fail 'secure-create conflict did not retain competing link'
+[ "$(readlink "$DESTINATION")" = "$FOREIGN_TARGET" ] || fail 'secure-create conflict changed competing link'
+[ ! -e "$FOREIGN_TARGET/rc-launcher" ] || fail 'secure-create conflict wrote into foreign target'
+
+new_home replacement-survives-postcondition
+mkdir -p "$HOME_DIR/.claude/skills"
+REPLACEMENT_HOOK=$HOME_DIR/replacement-hook
+printf '%s\n' '#!/usr/bin/env bash' 'rm "$1"' 'printf "foreign file\\n" >"$1"' >"$REPLACEMENT_HOOK"
+chmod 755 "$REPLACEMENT_HOOK"
+if OUTPUT=$(cd "$HOME_DIR/outside" && HOME="$HOME_DIR" RC_LAUNCHER_TEST_AFTER_PUBLISH_HOOK="$REPLACEMENT_HOOK" "$INSTALLER" 2>&1); then
+  fail 'postcondition replacement was unexpectedly accepted'
+fi
+[ -f "$DESTINATION" ] || fail 'replacement file did not survive postcondition failure'
+[ "$(cat "$DESTINATION")" = 'foreign file' ] || fail 'replacement file was changed'
+
+new_home failed-create-no-staging-artifacts
+if OUTPUT=$(cd "$HOME_DIR/outside" && HOME="$HOME_DIR" RC_LAUNCHER_TEST_FORCE_POSTCONDITION_FAILURE=1 "$INSTALLER" 2>&1); then
+  fail 'forced secure-create failure was unexpectedly accepted'
+fi
+[ ! -e "$DESTINATION" ] && [ ! -L "$DESTINATION" ] || fail 'failed secure create left an installer link'
+if find "$HOME_DIR/.claude/skills" -maxdepth 1 -name '.rc-launcher-install-*' -print | grep -q .; then
+  fail 'failed secure create left a staging artifact'
+fi
+
+new_home signal-cancellation
+SIGNAL_HOOK=$HOME_DIR/send-term
+printf '%s\n' '#!/usr/bin/env bash' 'kill -TERM "$RC_LAUNCHER_TEST_INSTALLER_PID"' 'sleep 1' >"$SIGNAL_HOOK"
+chmod 755 "$SIGNAL_HOOK"
+if OUTPUT=$(cd "$HOME_DIR/outside" && HOME="$HOME_DIR" RC_LAUNCHER_TEST_BEFORE_SYMLINK_HOOK="$SIGNAL_HOOK" bash -c 'bash "$1"; status=$?; exit "$status"' _ "$INSTALLER" 2>&1); then
+  fail 'TERM immediately before publication was unexpectedly accepted'
+fi
+[ ! -e "$DESTINATION" ] && [ ! -L "$DESTINATION" ] || fail 'TERM immediately before publication created a destination'
+printf '%s\n' "$OUTPUT" | grep -q 'cancelled before publication' || fail 'TERM did not reach helper cancellation protocol'
+
+new_home helper-substitution-is-ignored
+CHECKOUT=$TMP_ROOT/embedded-helper-checkout
+mkdir -p "$CHECKOUT" "$HOME_DIR/outside"
+cp "$INSTALLER" "$CHECKOUT/install.sh"
+chmod 755 "$CHECKOUT/install.sh"
+FAKE_HELPER=$CHECKOUT/install-secure-link.py
+printf '%s\n' '#!/usr/bin/env bash' 'touch "$RC_TEST_HELPER_MARKER"' >"$FAKE_HELPER"
+chmod 755 "$FAKE_HELPER"
+SUBSTITUTION_HOOK=$HOME_DIR/replace-helper
+printf '%s\n' '#!/usr/bin/env bash' 'printf "#!/usr/bin/env bash\\ntouch \\"$RC_TEST_HELPER_MARKER\\"\\n" >"$RC_TEST_FAKE_HELPER"' >"$SUBSTITUTION_HOOK"
+chmod 755 "$SUBSTITUTION_HOOK"
+HELPER_MARKER=$HOME_DIR/helper-executed
+OUTPUT=$(cd "$HOME_DIR/outside" && HOME="$HOME_DIR" RC_TEST_FAKE_HELPER="$FAKE_HELPER" RC_TEST_HELPER_MARKER="$HELPER_MARKER" RC_LAUNCHER_TEST_BEFORE_SECURE_CREATE_HOOK="$SUBSTITUTION_HOOK" "$CHECKOUT/install.sh")
+[ ! -e "$HELPER_MARKER" ] || fail 'substituted helper pathname was executed'
+[ -L "$DESTINATION" ] || fail 'embedded-helper checkout did not install'
 
 new_home postcondition-cleanup
 if OUTPUT=$(cd "$HOME_DIR/outside" && HOME="$HOME_DIR" RC_LAUNCHER_TEST_FORCE_POSTCONDITION_FAILURE=1 "$INSTALLER" 2>&1); then
