@@ -225,6 +225,48 @@ unknown_window=$("$tmux_bin" -S "$socket" list-windows -t '=rc-finalunknown' -F 
 eq "$("$tmux_bin" -S "$socket" show-options -w -t "$unknown_window" remain-on-exit)" 'remain-on-exit on'
 kill_s rc-finalunknown; unset STUB_CLAUDE_MODE; end_case
 
+# A tmux client that wedges after session creation must be killed as part of
+# the polling group.  The server (and therefore the launched session) is not
+# in that group and remains usable.
+begin_case wedged-client
+mkdir "$case_dir/bin"
+printf '%s\n' '#!/usr/bin/env bash' \
+  'for arg in "$@"; do [ "$arg" = capture-pane ] && { touch "$TMUX_WEDGE_STARTED"; sleep 30 & wedge_pid=$!; printf "%s\\n" "$wedge_pid" >"$TMUX_WEDGE_PID"; wait "$wedge_pid"; }; done' \
+  'exec "$TMUX_REAL" "$@"' >"$case_dir/bin/tmux"
+chmod 755 "$case_dir/bin/tmux"
+record=$case_dir/record; STUB_CLAUDE_MODE=never; set_stub_environment; started=$(date +%s)
+set +e
+PATH="$case_dir/bin:$tmp/bin:$base_path" TMUX_REAL="$tmux_bin" TMUX_WEDGE_STARTED="$case_dir/wedged" TMUX_WEDGE_PID="$case_dir/wedged.pid" STUB_CLAUDE_RECORD_DIR="$record" STUB_CLAUDE_MODE=never RC_LAUNCH_TIMEOUT_SECS=1 "$root/scripts/rc-launch.sh" "$target" wedged >"$case_dir/out" 2>"$case_dir/err"
+status=$?
+set -e
+eq "$status" 4; [ ! -s "$case_dir/out" ] || fail wedged-client-stdout
+[ $(( $(date +%s) - started )) -le 6 ] || fail wedged-client-budget
+[ -f "$case_dir/wedged" ] || fail wedged-client-not-reached
+[ -s "$case_dir/wedged.pid" ] || fail wedged-client-no-child
+! kill -0 "$(cat "$case_dir/wedged.pid")" 2>/dev/null || fail wedged-client-child-survived
+assert_server; "$tmux_bin" -S "$socket" has-session -t '=rc-wedged' || fail wedged-client-session
+kill_s rc-wedged; unset STUB_CLAUDE_MODE; end_case
+
+# Once stdout contains a URL, a stuck remain-on-exit reset is housekeeping:
+# the URL remains the only stdout line and the supervisor reports success.
+begin_case url-before-wedge
+mkdir "$case_dir/bin"
+printf '%s\n' '#!/usr/bin/env bash' \
+  'previous=; for arg in "$@"; do [ "$previous" = remain-on-exit ] && [ "$arg" = off ] && { touch "$TMUX_WEDGE_STARTED"; sleep 30 & wedge_pid=$!; printf "%s\\n" "$wedge_pid" >"$TMUX_WEDGE_PID"; wait "$wedge_pid"; }; previous=$arg; done' \
+  'exec "$TMUX_REAL" "$@"' >"$case_dir/bin/tmux"
+chmod 755 "$case_dir/bin/tmux"
+record=$case_dir/record; set_stub_environment; started=$(date +%s)
+set +e
+PATH="$case_dir/bin:$tmp/bin:$base_path" TMUX_REAL="$tmux_bin" TMUX_WEDGE_STARTED="$case_dir/wedged" TMUX_WEDGE_PID="$case_dir/wedged.pid" STUB_CLAUDE_RECORD_DIR="$record" RC_LAUNCH_TIMEOUT_SECS=1 "$root/scripts/rc-launch.sh" "$target" url-wedge >"$case_dir/out" 2>"$case_dir/err"
+status=$?
+set -e
+eq "$status" 0; printf '%s\n' 'https://claude.ai/remote/stub0123456789abcdef' >"$case_dir/expected"; bytes_eq "$case_dir/out" "$case_dir/expected"
+[ $(( $(date +%s) - started )) -le 6 ] || fail url-before-wedge-budget
+[ -f "$case_dir/wedged" ] || fail url-before-wedge-not-reached
+[ -s "$case_dir/wedged.pid" ] || fail url-before-wedge-no-child
+! kill -0 "$(cat "$case_dir/wedged.pid")" 2>/dev/null || fail url-before-wedge-child-survived
+assert_server; kill_s rc-url-wedge; end_case
+
 # A pre-existing server with stale PATH must still launch the validated stub PATH.
 case_dir=$tmp/stale-path; socket=$case_dir/tmux.sock; target=$case_dir/target; record=$case_dir/record; mkdir -p "$target" "$record"
 env PATH="$tmp/no-tmux" "$tmux_bin" -f /dev/null -S "$socket" new-session -d -s sentinel -c "$target" 'sleep 600'
@@ -281,9 +323,19 @@ kill_s rc-relative-exec; assert_server; end_case
 # the loser use the ordinary one-line collision exit instead of exit 4.
 begin_case concurrent-collision
 record=$case_dir/record; STUB_CLAUDE_MODE=never; set_stub_environment
+mkdir "$case_dir/bin"
+printf '%s\n' '#!/usr/bin/env bash' \
+  'for arg in "$@"; do [ "$arg" = has-session ] && command_name=has-session; done' \
+  'if [ "${command_name:-}" = has-session ] && [ ! -f "$TMUX_BARRIER_RELEASE" ]; then' \
+  '  while ! mkdir "$TMUX_BARRIER_LOCK" 2>/dev/null; do sleep 0.05; done' \
+  '  n=0; [ -f "$TMUX_BARRIER_COUNT" ] && n=$(cat "$TMUX_BARRIER_COUNT"); n=$((n + 1)); printf "%s\\n" "$n" >"$TMUX_BARRIER_COUNT"; rmdir "$TMUX_BARRIER_LOCK"' \
+  '  while [ "$(cat "$TMUX_BARRIER_COUNT")" -lt 2 ]; do sleep 0.05; done; : >"$TMUX_BARRIER_RELEASE"' \
+  'fi' \
+  'exec "$TMUX_REAL" "$@"' >"$case_dir/bin/tmux"
+chmod 755 "$case_dir/bin/tmux"
 set +e
-PATH="$tmp/bin:$base_path" STUB_CLAUDE_RECORD_DIR="$record" STUB_CLAUDE_MODE=never RC_LAUNCH_TIMEOUT_SECS=2 "$root/scripts/rc-launch.sh" "$target" concurrent >"$case_dir/one.out" 2>"$case_dir/one.err" & one_pid=$!
-PATH="$tmp/bin:$base_path" STUB_CLAUDE_RECORD_DIR="$record" STUB_CLAUDE_MODE=never RC_LAUNCH_TIMEOUT_SECS=2 "$root/scripts/rc-launch.sh" "$target" concurrent >"$case_dir/two.out" 2>"$case_dir/two.err" & two_pid=$!
+PATH="$case_dir/bin:$tmp/bin:$base_path" TMUX_REAL="$tmux_bin" TMUX_BARRIER_LOCK="$case_dir/lock" TMUX_BARRIER_COUNT="$case_dir/count" TMUX_BARRIER_RELEASE="$case_dir/release" STUB_CLAUDE_RECORD_DIR="$record" STUB_CLAUDE_MODE=never RC_LAUNCH_TIMEOUT_SECS=2 "$root/scripts/rc-launch.sh" "$target" concurrent >"$case_dir/one.out" 2>"$case_dir/one.err" & one_pid=$!
+PATH="$case_dir/bin:$tmp/bin:$base_path" TMUX_REAL="$tmux_bin" TMUX_BARRIER_LOCK="$case_dir/lock" TMUX_BARRIER_COUNT="$case_dir/count" TMUX_BARRIER_RELEASE="$case_dir/release" STUB_CLAUDE_RECORD_DIR="$record" STUB_CLAUDE_MODE=never RC_LAUNCH_TIMEOUT_SECS=2 "$root/scripts/rc-launch.sh" "$target" concurrent >"$case_dir/two.out" 2>"$case_dir/two.err" & two_pid=$!
 wait "$one_pid"; one_status=$?
 wait "$two_pid"; two_status=$?
 set -e
@@ -292,8 +344,27 @@ if [ "$one_status" = 2 ]; then collision_out=$case_dir/one.out; collision_err=$c
 eq "$winner_status" 3; [ ! -s "$collision_out" ] || fail concurrent-collision-stdout
 eq "$(wc -l < "$collision_err" | tr -d ' ')" 1
 grep -q 'session rc-concurrent already exists' "$collision_err" || fail concurrent-collision-message
+[ -f "$case_dir/release" ] || fail concurrent-collision-barrier
 "$tmux_bin" -S "$socket" has-session -t '=rc-concurrent' || fail concurrent-collision-session
 kill_s rc-concurrent; unset STUB_CLAUDE_MODE; end_case
+
+# The absolute budget starts before preflight.  Wedge the first has-session
+# client and a TERM-resistant descendant; neither may outlive deadline+grace.
+begin_case preflight-wedged-has-session
+mkdir "$case_dir/bin"
+printf '%s\n' '#!/usr/bin/env bash' \
+  'for arg in "$@"; do [ "$arg" = has-session ] && { trap "" TERM; sleep 30 & child=$!; trap "" TERM; printf "%s\\n" "$child" >"$TMUX_WEDGE_PID"; wait "$child"; }; done' \
+  'exec "$TMUX_REAL" "$@"' >"$case_dir/bin/tmux"
+chmod 755 "$case_dir/bin/tmux"
+started=$(date +%s)
+set +e
+PATH="$case_dir/bin:$tmp/bin:$base_path" TMUX_REAL="$tmux_bin" TMUX_WEDGE_PID="$case_dir/wedged.pid" STUB_CLAUDE_RECORD_DIR="$record" RC_LAUNCH_TIMEOUT_SECS=1 "$root/scripts/rc-launch.sh" "$target" preflight-wedge >"$case_dir/out" 2>"$case_dir/err"
+status=$?
+set -e
+eq "$status" 4; [ $(( $(date +%s) - started )) -le 7 ] || fail preflight-wedge-budget
+[ -s "$case_dir/wedged.pid" ] || fail preflight-wedge-no-child
+! kill -0 "$(cat "$case_dir/wedged.pid")" 2>/dev/null || fail preflight-wedge-child-survived
+assert_server; no_sessions || fail preflight-wedge-session; end_case
 
 # /proc is not a socket-creation location, regardless of caller privileges.
 bad=/proc/rc-launcher-smoke/tmux.sock

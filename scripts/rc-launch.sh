@@ -125,9 +125,16 @@ while [ "$i" -lt "${#name_source}" ]; do
 done
 session=rc-$name
 session_target="=$session"
-if run_tmux has-session -t "$session_target" 2>/dev/null; then usage_error "session $session already exists; use tmux attach -t $session or tmux kill-session -t $session"; fi
 SECONDS=0
-launch_seconds=0
+deadline=$timeout
+# The launched tmux session stays in the server's process group.  Everything
+# in this phase runs in a separate job-control group so a wedged tmux client
+# cannot hold the launcher past its total budget.  This includes preflight:
+# has-session, new-session, and the post-new-session collision recheck.
+launch_phase() {
+trap - INT TERM
+last_capture=; deadline_url=; next_tick=0; setup_failed=0; trust_observed=0
+if run_tmux has-session -t "$session_target" 2>/dev/null; then usage_error "session $session already exists; use tmux attach -t $session or tmux kill-session -t $session"; fi
 if ! created_ids=$(run_tmux new-session -d -P -F '#{session_id} #{window_id} #{pane_id}' -s "$session" -c "$resolved_dir" -- "$env_exec" -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT "PATH=$PATH" "$claude_exec" --remote-control "$name" 2>&1); then
   if run_tmux has-session -t "$session_target" 2>/dev/null; then
     usage_error "session $session already exists; use tmux attach -t $session or tmux kill-session -t $session"
@@ -144,10 +151,6 @@ if ! valid_tmux_id '$' "$session_id" || ! valid_tmux_id @ "$window_id" || ! vali
   printf 'failed to validate created tmux identifiers; cleanup is unsafe\n' >&2
   exit 4
 fi
-# An interrupted launcher deliberately leaves its detached session alone.
-trap 'exit 130' INT
-trap 'exit 143' TERM
-last_capture=; deadline_url=; deadline=$timeout; next_tick=0; setup_failed=0; trust_observed=0
 # A slow creation RPC still owns the launch budget: no further setup RPC is
 # allowed before the one final capture below.
 if [ "$SECONDS" -lt "$deadline" ]; then
@@ -164,7 +167,7 @@ if [ "$setup_failed" -eq 1 ] && [ "$SECONDS" -lt "$deadline" ]; then
     printf 'failed to enable remain-on-exit for session %s\n' "$session" >&2; report_failure_evidence; kill_created_session; exit 4
 fi
 while :; do
-  now=$((SECONDS - launch_seconds))
+  now=$SECONDS
   [ "$now" -ge "$deadline" ] && break
   if [ "$now" -lt "$next_tick" ]; then sleep $((next_tick - now)); continue; fi
   next_tick=$((now + 1))
@@ -172,7 +175,17 @@ while :; do
   if capture=$(run_tmux capture-pane -p -S - -J -t "$pane_id" 2>/dev/null); then
     last_capture=$capture; url=$(extract_url "$capture")
     if [ -n "$url" ]; then
-      if [ $((SECONDS - launch_seconds)) -lt "$deadline" ]; then printf '%s\n' "$url"; reset_remain_on_exit; exit 0; fi
+      if [ "$SECONDS" -lt "$deadline" ]; then
+        # Keep TERM deferred across publication: a marker can never claim a
+        # successful URL which was not written to stdout.
+        trap '' INT TERM
+        printf '%s\n' "$url"
+        : >"$supervisor_dir/url_printed"
+        trap - INT TERM
+        reset_remain_on_exit
+        : >"$supervisor_dir/cleanup_done"
+        exit 0
+      fi
       deadline_url=$url
     fi
     if [ -z "$url" ] && trust_prompt "$capture"; then
@@ -185,6 +198,7 @@ while :; do
   [ "$SECONDS" -ge "$deadline" ] && break
   pane_dead; pane_state=$?
   [ "$SECONDS" -ge "$deadline" ] && break
+  if [ "$state" -eq 0 ] && [ "$pane_state" -eq 1 ]; then : >"$supervisor_dir/last_alive"; fi
   if [ "$trust_pending" -eq 1 ]; then
     # Scrollback can retain the prompt after Claude exits or the user answers
     # it.  Exit 5 needs a live pane and a fresh visible-screen prompt.
@@ -205,11 +219,19 @@ while :; do
       exit 4
     fi
   fi
-  if [ "$state" -eq 1 ] || [ "$pane_state" -eq 0 ]; then
+  if [ "$state" -eq 1 ] && [ "$pane_state" -ne 2 ]; then
     # A prompt was actionable earlier in this launch, but its pane is no
     # longer live.  Keep its retained evidence instead of cleaning it up.
     if [ "$trust_observed" -eq 1 ]; then report_failure_evidence; exit 4; fi
     launch_failed
+  fi
+  if [ "$state" -eq 0 ] && [ "$pane_state" -eq 0 ]; then
+    if [ "$trust_observed" -eq 1 ]; then report_failure_evidence; exit 4; fi
+    launch_failed
+  fi
+  if [ "$state" -eq 2 ] || [ "$pane_state" -eq 2 ]; then
+    report_failure_evidence
+    exit 4
   fi
 done
 # Final capture: the only post-deadline attempt eligible to return a URL.
@@ -228,8 +250,13 @@ pane_dead final; pane_state=$?
 # Only a current live-pane result authorizes remain-on-exit reset.  A URL
 # still wins, but unknown/dead paths intentionally leave retained evidence.
 if [ -n "$final_url" ] || [ -n "$deadline_url" ]; then
+  trap '' INT TERM
   if [ -n "$final_url" ]; then printf '%s\n' "$final_url"; else printf '%s\n' "$deadline_url"; fi
-  [ "$pane_state" -eq 1 ] && reset_remain_on_exit
+  : >"$supervisor_dir/url_printed"
+  trap - INT TERM
+  # A retained window is safe to reset once both identities were confirmed,
+  # whether Claude is still live or has already exited.
+  if [ "$state" -eq 0 ] && { [ "$pane_state" -eq 0 ] || [ "$pane_state" -eq 1 ]; }; then reset_remain_on_exit; : >"$supervisor_dir/cleanup_done"; fi
   exit 0
 fi
 if trust_prompt "$last_capture"; then
@@ -255,13 +282,89 @@ if [ "$trust_observed" -eq 1 ] && { [ "$state" -ne 0 ] || [ "$pane_state" -ne 1 
   report_failure_evidence
   exit 4
 fi
-if [ "$pane_state" -eq 1 ]; then
+if [ "$state" -eq 0 ] && [ "$pane_state" -eq 1 ]; then
   reset_remain_on_exit
   printf 'session %s is still running without a Remote Control URL; use tmux attach -t %s or tmux kill-session -t %s\n' "$session" "$session" "$session" >&2
   exit 3
 fi
-if [ "$pane_state" -eq 0 ]; then launch_failed; fi
-# A failed final pane probe is unknown regardless of session_state; never
-# reset or kill a retained pane based on stale liveness.
+if [ "$state" -eq 1 ] && [ "$pane_state" -ne 2 ]; then
+  : >"$supervisor_dir/definitive_gone"
+  # gone+unknown is deliberately non-destructive; only known pane state can
+  # authorize cleanup of this launch's retained session.
+  [ "$pane_state" -ne 2 ] && launch_failed
+  report_failure_evidence
+  exit 4
+fi
+if [ "$state" -eq 0 ] && [ "$pane_state" -eq 0 ]; then launch_failed; fi
+# Every remaining combination contains an unknown probe.  Never reset or kill
+# a retained pane from an incomplete liveness picture.
 report_failure_evidence
 exit 4
+}
+
+set -m
+supervisor_dir=$(mktemp -d "${TMPDIR:-/tmp}/rc-launch-supervisor.XXXXXX") || exit 4
+supervisor_signal=
+supervisor_cleanup() { rm -rf "$supervisor_dir"; }
+group_alive() { kill -0 -- "-$poll_pgid" 2>/dev/null; }
+supervisor_cancel() {
+  if [ -n "${poll_pgid:-}" ]; then
+    cancel_term_deadline=$((SECONDS + 3))
+    kill -TERM -- "-$poll_pgid" 2>/dev/null || :
+    while group_alive && [ "$SECONDS" -lt "$cancel_term_deadline" ]; do sleep 1; done
+    group_alive && kill -KILL -- "-$poll_pgid" 2>/dev/null || :
+    while group_alive; do sleep 1; done
+    wait "$poll_pid" 2>/dev/null || :
+  fi
+  supervisor_cleanup
+  [ "$supervisor_signal" = INT ] && exit 130
+  exit 143
+}
+# PIN-5: the child blocks at this publication gate.  The parent records any
+# signal, publishes its PID/PGID, then either kills/reaps it or releases it.
+gate=$supervisor_dir/gate
+mkfifo "$gate" || { supervisor_cleanup; exit 4; }
+trap 'supervisor_signal=INT' INT
+trap 'supervisor_signal=TERM' TERM
+( IFS= read -r _ <"$gate"; launch_phase ) & poll_pid=$!
+poll_pgid=$poll_pid
+[ -z "$supervisor_signal" ] || supervisor_cancel
+printf 'go\n' >"$gate"
+
+term_sent=0
+kill_sent=0
+while group_alive; do
+  [ -z "$supervisor_signal" ] || supervisor_cancel
+  now=$SECONDS
+  if [ "$now" -ge $((deadline + 3)) ] && [ "$term_sent" -eq 0 ]; then
+    kill -TERM -- "-$poll_pgid" 2>/dev/null || :
+    term_sent=1
+  fi
+  if [ "$now" -ge $((deadline + 5)) ] && [ "$kill_sent" -eq 0 ]; then
+    kill -KILL -- "-$poll_pgid" 2>/dev/null || :
+    kill_sent=1
+    # Recheck immediately: an extra one-second supervisor sleep after KILL
+    # would exceed the published timeout+6 bound on an unlucky tick.
+    continue
+  fi
+  sleep 1
+done
+wait "$poll_pid"; poll_status=$?
+if [ "$term_sent" -eq 1 ] || [ "$kill_sent" -eq 1 ]; then
+  if [ -f "$supervisor_dir/url_printed" ]; then
+    [ -f "$supervisor_dir/cleanup_done" ] || warn "could not confirm remain-on-exit cleanup for session $session"
+    supervisor_cleanup
+    exit 0
+  fi
+  if [ -f "$supervisor_dir/definitive_gone" ]; then supervisor_cleanup; exit 4; fi
+  if [ -f "$supervisor_dir/last_alive" ]; then
+    warn "tmux stopped responding before a Remote Control URL appeared; session $session was last confirmed running"
+    supervisor_cleanup
+    exit 3
+  fi
+  printf 'session %s ended before a Remote Control URL appeared:\nno pane output was captured\n' "$session" >&2
+  supervisor_cleanup
+  exit 4
+fi
+supervisor_cleanup
+exit "$poll_status"
